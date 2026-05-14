@@ -26,7 +26,12 @@ import {
 	Web3BaseProvider,
 	Web3ProviderStatus,
 } from 'web3-types';
-import { InvalidClientError, MethodNotImplementedError, ResponseError } from 'web3-errors';
+import {
+	InvalidClientError,
+	MethodNotImplementedError,
+	OperationTimeoutError,
+	ResponseError,
+} from 'web3-errors';
 import { HttpProviderOptions } from './types.js';
 
 export { HttpProviderOptions } from './types.js';
@@ -46,6 +51,49 @@ export default class HttpProvider<
 
 	private static validateClientUrl(clientUrl: string): boolean {
 		return typeof clientUrl === 'string' ? /^http(s)?:\/\//i.test(clientUrl) : false;
+	}
+
+	private static getRequestOptionsWithTimeout(
+		providerOptionsCombined: RequestInit,
+		timeout?: number,
+	): {
+		requestOptions: RequestInit;
+		timeoutId?: ReturnType<typeof setTimeout>;
+		timeoutPromise?: Promise<never>;
+	} {
+		if (timeout === undefined) {
+			return { requestOptions: providerOptionsCombined };
+		}
+
+		const abortController = new AbortController();
+		const providerSignal = providerOptionsCombined.signal;
+
+		if (providerSignal) {
+			if (providerSignal.aborted) {
+				abortController.abort();
+			} else {
+				providerSignal.addEventListener('abort', () => abortController.abort(), {
+					once: true,
+				});
+			}
+		}
+
+		let timeoutId: ReturnType<typeof setTimeout> | undefined;
+		const timeoutPromise = new Promise<never>((_, reject) => {
+			timeoutId = setTimeout(() => {
+				reject(new OperationTimeoutError(`Request timed out after ${timeout} ms.`));
+				abortController.abort();
+			}, timeout);
+		});
+
+		return {
+			requestOptions: {
+				...providerOptionsCombined,
+				signal: abortController.signal,
+			},
+			timeoutId,
+			timeoutPromise,
+		};
 	}
 
 	/* eslint-disable class-methods-use-this */
@@ -69,21 +117,37 @@ export default class HttpProvider<
 			...this.httpProviderOptions?.providerOptions,
 			...requestOptions,
 		};
-		const response = await fetch(this.clientUrl, {
-			...providerOptionsCombined,
-			method: 'POST',
-			headers: {
-				...providerOptionsCombined.headers,
-				'Content-Type': 'application/json',
-			},
-			body: JSON.stringify(payload),
-		});
-		if (!response.ok) {
-			// eslint-disable-next-line @typescript-eslint/no-unsafe-argument
-			throw new ResponseError(await response.json(), undefined, undefined, response.status);
-		}
+		const {
+			requestOptions: fetchOptions,
+			timeoutId,
+			timeoutPromise,
+		} = HttpProvider.getRequestOptionsWithTimeout(
+			providerOptionsCombined,
+			this.httpProviderOptions?.timeout,
+		);
 
-		return (await response.json()) as JsonRpcResponseWithResult<ResultType>;
+		try {
+			const fetchPromise = fetch(this.clientUrl, {
+				...fetchOptions,
+				method: 'POST',
+				headers: {
+					...fetchOptions.headers,
+					'Content-Type': 'application/json',
+				},
+				body: JSON.stringify(payload),
+			});
+			const response = timeoutPromise
+				? await Promise.race([fetchPromise, timeoutPromise])
+				: await fetchPromise;
+			if (!response.ok) {
+				// eslint-disable-next-line @typescript-eslint/no-unsafe-argument
+				throw new ResponseError(await response.json(), undefined, undefined, response.status);
+			}
+
+			return (await response.json()) as JsonRpcResponseWithResult<ResultType>;
+		} finally {
+			if (timeoutId !== undefined) clearTimeout(timeoutId);
+		}
 	}
 
 	/* eslint-disable class-methods-use-this */

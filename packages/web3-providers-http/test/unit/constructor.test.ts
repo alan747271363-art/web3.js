@@ -40,6 +40,10 @@ describe('HttpProvider', () => {
 		expect(() => new HttpProvider('http://localhost:8545', httpProviderOptions)).not.toThrow();
 	});
 
+	it('Allows for timeout to be passed upon instantiation', () => {
+		expect(() => new HttpProvider('http://localhost:8545', { timeout: 0 })).not.toThrow();
+	});
+
 	for (const validClient of validClients) {
 		it(`Instantiation with valid client - ${validClient}`, () => {
 			expect(() => new HttpProvider(validClient)).not.toThrow();
