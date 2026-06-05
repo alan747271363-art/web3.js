@@ -26,7 +26,12 @@ import {
 	Web3BaseProvider,
 	Web3ProviderStatus,
 } from 'web3-types';
-import { InvalidClientError, MethodNotImplementedError, ResponseError } from 'web3-errors';
+import {
+	ConnectionTimeoutError,
+	InvalidClientError,
+	MethodNotImplementedError,
+	ResponseError,
+} from 'web3-errors';
 import { HttpProviderOptions } from './types.js';
 
 export { HttpProviderOptions } from './types.js';
@@ -69,21 +74,45 @@ export default class HttpProvider<
 			...this.httpProviderOptions?.providerOptions,
 			...requestOptions,
 		};
-		const response = await fetch(this.clientUrl, {
-			...providerOptionsCombined,
-			method: 'POST',
-			headers: {
-				...providerOptionsCombined.headers,
-				'Content-Type': 'application/json',
-			},
-			body: JSON.stringify(payload),
-		});
-		if (!response.ok) {
-			// eslint-disable-next-line @typescript-eslint/no-unsafe-argument
-			throw new ResponseError(await response.json(), undefined, undefined, response.status);
-		}
+		const {
+			timeout: providerTimeout,
+			...providerOptionsWithoutTimeout
+		} = providerOptionsCombined;
+		const timeout = providerTimeout ?? this.httpProviderOptions?.timeout;
+		let timeoutId: ReturnType<typeof setTimeout> | undefined;
 
-		return (await response.json()) as JsonRpcResponseWithResult<ResultType>;
+		try {
+			const fetchRequest = fetch(this.clientUrl, {
+				...providerOptionsWithoutTimeout,
+				method: 'POST',
+				headers: {
+					...providerOptionsWithoutTimeout.headers,
+					'Content-Type': 'application/json',
+				},
+				body: JSON.stringify(payload),
+			});
+			const response =
+				typeof timeout === 'number' && Number.isFinite(timeout) && timeout >= 0
+					? await Promise.race([
+							fetchRequest,
+							new Promise<never>((_resolve, reject) => {
+								timeoutId = setTimeout(
+									() => reject(new ConnectionTimeoutError(timeout)),
+									timeout,
+								);
+							}),
+					  ])
+					: await fetchRequest;
+
+			if (!response.ok) {
+				// eslint-disable-next-line @typescript-eslint/no-unsafe-argument
+				throw new ResponseError(await response.json(), undefined, undefined, response.status);
+			}
+
+			return (await response.json()) as JsonRpcResponseWithResult<ResultType>;
+		} finally {
+			if (timeoutId) clearTimeout(timeoutId);
+		}
 	}
 
 	/* eslint-disable class-methods-use-this */
